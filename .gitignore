@@ -1,0 +1,9 @@
+# secrets & runtime
+.env
+*.log
+hy3-debug.log
+hy3-requests.log
+codex-system-prompt.txt
+
+# node
+node_modules/

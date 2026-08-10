@@ -1,0 +1,10 @@
+{
+  "name": "hy3-proxy",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Reverse proxy for Tencent Token Plan hy3 (Hunyuan 3), OpenAI-compatible",
+  "main": "proxy.js",
+  "scripts": {
+    "start": "node proxy.js"
+  }
+}

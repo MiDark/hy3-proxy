@@ -61,6 +61,34 @@ API Key:   任意非空（本代理不校验）
 Model:     hy3
 ```
 
+## 日志
+
+代理运行时会写入以下文件（位于项目目录）：
+
+| 文件 | 内容 |
+|------|------|
+| `hy3-debug.log` | 每条请求的元数据：路由、是否流式、模型、tools 数量、各消息角色/长度/前 160 字符、上游状态码、内容过滤标记，带 `reqId` 关联 |
+| `hy3-error.log` | 结构化错误日志（JSON）：代理内部异常（含 stack）、上游非 200 错误正文（`upstream_body`）、内容过滤命中，带 `reqId` 关联 |
+| `hy3-requests.log` | 仅当请求带 `tools` 时记录完整请求体 |
+| `hy3.out.log` / `hy3.err.log` | 由 `start-hy3.bat` 重定向的 node stdout/stderr |
+
+排障时，先用报错时间或客户端拿到的 `req_xxx` id 在 `hy3-error.log` 与 `hy3-debug.log` 中交叉定位同一次请求。
+
+**日志轮转**：`hy3-debug.log` / `hy3-error.log` / `hy3-requests.log` 在超过单文件大小上限、或跨天时会自动切卷，归档文件**按日期标记命名**（不再用 `.1/.2`）：
+
+- 当天首次切卷：`hy3-error.log.2026-08-18`
+- 同一天多次切卷：追加时间后缀 `hy3-error.log.2026-08-18-143500`
+- 超过保留份数的最旧归档按日期自动删除
+
+可通过环境变量调整：
+
+```
+MAX_LOG_BYTES=5242880     # 单文件上限（字节），默认 5MB（下限 64KB）
+MAX_LOG_BACKUPS=30        # 保留的日期归档份数，默认 30（约一个月）
+```
+
+> `.env`、`*.log` 等已被 `.gitignore` 忽略，请勿提交凭证与日志。
+
 ## 说明与免责声明
 
 - hy3 免费活动有期限（`hy3-free-trial-202608`），结束时间以上游为准。

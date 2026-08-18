@@ -19,7 +19,7 @@ function loadEnvValue(name) {
 }
 
 const PORT = parseInt(process.env.PORT || loadEnvValue('PORT') || '8910', 10);
-const MODEL = process.env.MODEL || loadEnvValue('MODEL') || 'hunyuan-3';
+const MODEL = 'hy3';
 const API_KEY = loadEnvValue('API_KEY') || process.env.API_KEY || '';
 const base = `http://127.0.0.1:${PORT}/v1`;
 const body = { model: MODEL, messages: [{ role: 'user', content: 'ping' }], stream: false };

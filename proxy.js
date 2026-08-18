@@ -88,8 +88,7 @@ function clientAuthorized(req) {
 
 const PORT = parseInt(process.env.PORT || '8910', 10);
 const UPSTREAM_URL = process.env.UPSTREAM_URL || 'https://copilot.tencent.com/v2/chat/completions';
-const MODEL = process.env.MODEL || 'hunyuan-3';            // 对外暴露给客户端的模型名（客户端在 model 字段使用此值）
-const UPSTREAM_MODEL = process.env.UPSTREAM_MODEL || 'hy3'; // 真正发给上游的模型名（hy3 = 腾讯混元 3 免费通道活动模型）
+const MODEL = 'hy3'; // 统一模型名（hy3 = 腾讯混元 3 免费通道活动模型）：/v1/models 与上游请求均使用此值
 const up = new URL(UPSTREAM_URL);
 
 // ---------- auth from env only ----------
@@ -387,7 +386,7 @@ function responsesInputToMessages(input) {
   return messages;
 }
 function responsesToChat(req) {
-  const chat = { model: UPSTREAM_MODEL, messages: responsesInputToMessages(req.input), stream: true };
+  const chat = { model: MODEL, messages: responsesInputToMessages(req.input), stream: true };
   if (req.instructions && typeof req.instructions === 'string' && req.instructions.trim()) {
     chat.messages.unshift({ role: 'system', content: req.instructions });
   }
@@ -602,7 +601,7 @@ const server = http.createServer(async (req, res) => {
       let body;
       try { body = JSON.parse(raw); } catch { return sendJson(res, 400, { error: { message: 'invalid json body', type: 'invalid_request_error', code: 'invalid_request_body' } }); }
       const clientStream = body.stream === true;
-      body.model = UPSTREAM_MODEL;
+      body.model = MODEL;
       body.stream = true;
       if (Array.isArray(body.messages)) {
         body.messages = body.messages.map((m) => (m && m.role === 'developer' ? { ...m, role: 'system' } : m));
@@ -768,7 +767,7 @@ function onListening() {
   console.log('------------------------------------------------------------');
   console.log(` WorkBuddy 上游鉴权 : token=${AUTH.token ? 'set' : 'EMPTY'} user_id=${AUTH.uid ? 'set' : 'EMPTY'}`);
   if (wbLoginLoaded) console.log('         （WB 登录态由代理自动从 WorkBuddy 客户端读取并写入 .env）');
-  console.log(` 上游地址 : ${UPSTREAM_URL}  (上游模型 ${UPSTREAM_MODEL})`);
+  console.log(` 上游地址 : ${UPSTREAM_URL}  (上游模型 ${MODEL})`);
   console.log('============================================================');
   if (!AUTH.token || !AUTH.uid) {
     console.warn('[hy3][警告] 未检测到 WorkBuddy 登录态 (WB_ACCESS_TOKEN/WB_USER_ID)，代理将返回 503。');

@@ -3,9 +3,11 @@
 把 WorkBuddy 客户端里免费的 **hy3**（腾讯混元 3，Hunyuan 3）反代成本地 OpenAI 兼容 API。
 
 - 上游：WorkBuddy 官方网关 `https://copilot.tencent.com/v2/chat/completions`
-- 鉴权：`Authorization: Bearer <WorkBuddy accessToken>` + `X-User-Id`
+- 鉴权（两层）：
+  - **客户端 → 本代理**：`Authorization: Bearer <API_KEY>`（未配置则启动时随机生成并写入 `.env`）
+  - **本代理 → 上游**：`Authorization: Bearer <WorkBuddy accessToken>` + `X-User-Id`
 - 端点：`/v1/chat/completions`、`/v1/responses`（Responses 自动转换，非流式自动合并 SSE）
-- 特性：流式/非流式、工具调用、上下文裁剪（默认 180K，`MAX_INPUT_TOKENS` 可调）、一键 bat 启动 + 自动测试
+- 特性：流式/非流式、工具调用、上下文裁剪（默认 180K，`MAX_INPUT_TOKENS` 可调）、启动自检（自动读登录态 / 生成密钥 / 释放端口 / 自检）
 
 ## 原理
 
@@ -20,45 +22,63 @@ WorkBuddy 客户端里 hy3 的免费额度（活动 `hy3-free-trial-202608`）�
 ```
 PORT=8910
 UPSTREAM_URL=https://copilot.tencent.com/v2/chat/completions
-MODEL=hy3
+MODEL=hunyuan-3
+UPSTREAM_MODEL=hy3
+API_KEY=
 MAX_INPUT_TOKENS=180000
 WB_ACCESS_TOKEN=
 WB_USER_ID=
 ```
 
+- `API_KEY`：客户端调用本代理的鉴权密钥。**留空时启动会自动生成 `sk-xxxx` 并写入 `.env`**，
+  之后所有客户端请求都必须在 `Authorization: Bearer <API_KEY>` 中携带它（缺失/错误返回 401）。
+  想换密钥直接改 `.env` 里的 `API_KEY` 重启即可；想彻底关闭客户端鉴权可把 `API_KEY` 设为固定值并在客户端使用同样的值。
+- `MODEL`：对外暴露给客户端的模型名（客户端请求的 `model` 字段使用此值，默认 `hunyuan-3`）。
+- `UPSTREAM_MODEL`：真正发给上游的模型名（默认 `hy3`，对应免费通道活动模型；一般无需修改）。
 - `WB_ACCESS_TOKEN` / `WB_USER_ID`：WorkBuddy 登录态。
-  运行 `start-hy3.bat` 会自动从 WorkBuddy 客户端登录文件读取并写入 `.env`（Windows）；
-  也可以手动填写。
+  代理启动时会自动从 WorkBuddy 客户端登录文件（`%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info`）读取并写入 `.env`（仅 Windows，由 Node 直连读取，无需 powershell/hy3-env.ps1）；也可手动填写。
 - token 过期后：先在 WorkBuddy 客户端登录一次，再重跑 `start-hy3.bat`。
 
 ## 启动与测试
+
+所有启动逻辑（读取 WorkBuddy 登录态、生成/持久化 API 密钥、释放被占用的端口、打印接入信息、自检 `/v1/models`）都在 `proxy.js` 内由 Node 完成，bat 只是 4 行启动器：
 
 ```bash
 node proxy.js
 ```
 
-Windows 一键脚本（自动读登录态 -> 写 .env -> 停旧进程 -> 启动 -> 自动测试）：
+Windows 一键启动（仅 `chcp 65001` + `node proxy.js`，**无中文、无 powershell、无 .ps1**，所有中文提示由 Node 控制台以 UTF-8 输出，规避了 bat 中文乱码问题）：
 
 ```bat
 start-hy3.bat
 ```
 
+启动后控制台会直接打印三项接入信息（API 密钥 / API 地址 / 模型名称）并自检 `/v1/models` 是否返回 200。
+如需完整对话测试，可另跑 `node hy3-test.js`（自动从 `.env` 读取 `API_KEY` 发一次 `chat/completions`）：
+
+```bash
+node hy3-test.js
+```
+
 手动测试：
 
 ```bash
-curl http://127.0.0.1:8910/v1/models
-curl http://127.0.0.1:8910/v1/chat/completions -H "Content-Type: application/json" \
-  -d '{"model":"hy3","messages":[{"role":"user","content":"ping"}],"stream":false}'
-curl http://127.0.0.1:8910/v1/responses -H "Content-Type: application/json" \
-  -d '{"model":"hy3","input":"ping","stream":false}'
+# API_KEY 取启动日志或 .env 中的值
+curl http://127.0.0.1:8910/v1/models -H "Authorization: Bearer $API_KEY"
+curl http://127.0.0.1:8910/v1/chat/completions -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \
+  -d '{"model":"hunyuan-3","messages":[{"role":"user","content":"ping"}],"stream":false}'
+curl http://127.0.0.1:8910/v1/responses -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \
+  -d '{"model":"hunyuan-3","input":"ping","stream":false}'
+# 未携带密钥会被拒绝：
+curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8910/v1/chat/completions   # -> 401
 ```
 
 客户端配置：
 
 ```
 Base URL:  http://127.0.0.1:8910/v1
-API Key:   任意非空（本代理不校验）
-Model:     hy3
+API Key:   启动日志/.env 中的 API_KEY（如 sk-xxxx...）
+Model:     hunyuan-3
 ```
 
 ## 日志
@@ -70,7 +90,8 @@ Model:     hy3
 | `hy3-debug.log` | 每条请求的元数据：路由、是否流式、模型、tools 数量、各消息角色/长度/前 160 字符、上游状态码、内容过滤标记，带 `reqId` 关联 |
 | `hy3-error.log` | 结构化错误日志（JSON）：代理内部异常（含 stack）、上游非 200 错误正文（`upstream_body`）、内容过滤命中，带 `reqId` 关联 |
 | `hy3-requests.log` | 仅当请求带 `tools` 时记录完整请求体 |
-| `hy3.out.log` / `hy3.err.log` | 由 `start-hy3.bat` 重定向的 node stdout/stderr |
+
+> 代理的控制台输出（启动 banner、自检结果、警告）直接打印到运行 `start-hy3.bat` 的终端窗口；持久化日志见上表三个文件。
 
 排障时，先用报错时间或客户端拿到的 `req_xxx` id 在 `hy3-error.log` 与 `hy3-debug.log` 中交叉定位同一次请求。
 

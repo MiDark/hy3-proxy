@@ -31,8 +31,10 @@ WB_USER_ID=
 - `API_KEY`：客户端调用本代理的鉴权密钥。**留空时启动会自动生成 `sk-xxxx` 并写入 `.env`**，
   之后所有客户端请求都必须在 `Authorization: Bearer <API_KEY>` 中携带它（缺失/错误返回 401）。
   想换密钥直接改 `.env` 里的 `API_KEY` 重启即可；想彻底关闭客户端鉴权可把 `API_KEY` 设为固定值并在客户端使用同样的值。
-- 模型名固定为 `hy3`（对应免费通道活动模型），无需配置：对外 `GET /v1/models` 返回 `hy3`；
-  客户端请求里无论 `model` 传什么值，都会统一改写为 `hy3` 再发往上游。
+- 模型固定为 `hy3`（对应免费通道活动模型），无需配置：对外 `GET /v1/models` 返回模型
+  `hy3-chat`（显示名 `hy3`，分组 `hy3`；ID 带 `hy3-` 前缀是为了让 Cherry Studio 等客户端
+  能推导出分组名，避免落到服务商的 UUID 分组）；客户端请求里无论 `model` 传什么值，
+  都会统一改写为 `hy3` 再发往上游。
 - `WB_ACCESS_TOKEN` / `WB_USER_ID`：WorkBuddy 登录态。
   代理启动时会自动从 WorkBuddy 客户端登录文件（`%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info`）读取并写入 `.env`（仅 Windows，由 Node 直连读取，无需 powershell/hy3-env.ps1）；也可手动填写。
 - token 过期后：先在 WorkBuddy 客户端登录一次，再重跑 `start-hy3.bat`。

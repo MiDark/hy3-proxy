@@ -88,7 +88,9 @@ function clientAuthorized(req) {
 
 const PORT = parseInt(process.env.PORT || '8910', 10);
 const UPSTREAM_URL = process.env.UPSTREAM_URL || 'https://copilot.tencent.com/v2/chat/completions';
-const MODEL = 'hy3'; // 统一模型名（hy3 = 腾讯混元 3 免费通道活动模型）：/v1/models 与上游请求均使用此值
+const MODEL = 'hy3'; // 统一上游模型名（hy3 = 腾讯混元 3 免费通道活动模型）：客户端请求的 model 一律改写为此值
+const MODEL_ID = 'hy3-chat'; // /v1/models 对外暴露的模型 ID：Cherry Studio 等客户端按 ID 前缀推导分组（hy3-* → 分组 hy3），避免落到 provider 的 UUID 分组
+const MODEL_GROUP = 'hy3'; // /v1/models 返回的分组名（OpenAI 兼容扩展字段，供读取 group 的客户端使用）
 const up = new URL(UPSTREAM_URL);
 
 // ---------- auth from env only ----------
@@ -588,7 +590,7 @@ const server = http.createServer(async (req, res) => {
       }
     }
     if (req.method === 'GET' && (url === '/v1/models' || url === '/models')) {
-      return sendJson(res, 200, { object: 'list', data: [{ id: MODEL, object: 'model', owned_by: 'tencent', created: 0 }] });
+      return sendJson(res, 200, { object: 'list', data: [{ id: MODEL_ID, name: MODEL, group: MODEL_GROUP, object: 'model', owned_by: 'tencent', created: 0 }] });
     }
     if (req.method !== 'POST') return sendJson(res, 405, { error: { message: 'method not allowed', type: 'invalid_request_error', code: 'method_not_allowed' } });
     if (!AUTH.token || !AUTH.uid) {

@@ -1,9 +1,13 @@
-# secrets & runtime
+# secrets / local config (not to be committed)
 .env
-*.log
-hy3-debug.log
-hy3-requests.log
-codex-system-prompt.txt
 
-# node
+# logs produced at runtime
+*.log
+hy3.out.log
+hy3.err.log
+
+# dependencies (none currently, but keep safe)
 node_modules/
+
+# local project memory / agent working files (not to be committed)
+.workbuddy/

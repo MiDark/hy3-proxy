@@ -2,22 +2,94 @@ const http = require('http');
 const https = require('https');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { Transform } = require('stream');
+const { execSync } = require('child_process');
 
 // ---------- env ----------
 function loadEnv() {
   const f = path.join(__dirname, '.env');
   if (!fs.existsSync(f)) return;
-  for (const line of fs.readFileSync(f, 'utf8').replace(/^\uFEFF/, '').split(/\r?\n/)) {
+  let raw = fs.readFileSync(f, 'utf8');
+  if (raw.charCodeAt(0) === 0xFEFF) raw = raw.slice(1); // strip UTF-8 BOM
+  for (const line of raw.split(/\r?\n/)) {
     const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/);
     if (m && !(m[1] in process.env)) process.env[m[1]] = m[2].trim().replace(/^["']|["']$/g, '');
   }
 }
 loadEnv();
 
+// ---------- client-facing API key (proxy auth) ----------
+// If API_KEY is not set in .env, generate a random one and persist it so the
+// proxy always has a stable key to authenticate clients against. Never throws.
+function setEnvVar(name, value) {
+  try {
+    const f = path.join(__dirname, '.env');
+    let lines = [];
+    if (fs.existsSync(f)) {
+      let raw = fs.readFileSync(f, 'utf8');
+      if (raw.charCodeAt(0) === 0xFEFF) raw = raw.slice(1); // strip UTF-8 BOM
+      lines = raw.split(/\r?\n/);
+    }
+    let found = false;
+    const out = [];
+    for (const l of lines) {
+      if (l.match(new RegExp('^\\s*' + name + '\\s*='))) { out.push(`${name}=${value}`); found = true; }
+      else out.push(l);
+    }
+    if (!found) out.push(`${name}=${value}`);
+    while (out.length && out[out.length - 1] === '') out.pop();
+    fs.writeFileSync(f, out.join('\n') + '\n', 'utf8');
+  } catch (e) { /* never break the proxy when persisting config */ }
+}
+
+// ---------- WorkBuddy 桌面客户端登录态（仅 Windows） ----------
+// WorkBuddy 客户端把登录态存成 %LOCALAPPDATA% 下的一个 UTF-8 JSON 文件。
+// 启动时由 Node 直接读取（Node 读 UTF-8 不会有 cmd/powershell 的 GBK 误解码坑），
+// 仅当 .env 里没有 WB_ACCESS_TOKEN/WB_USER_ID 时，才把读到的值写回 .env，供后续启动复用。
+let wbLoginLoaded = false;
+function loadWorkbuddyLogin() {
+  if (process.platform !== 'win32') return;
+  const authFile = path.join(process.env.LOCALAPPDATA || '', 'CodeBuddyExtension', 'Data', 'Public', 'auth', 'workbuddy-desktop.info');
+  if (!fs.existsSync(authFile)) return;
+  let info;
+  try { info = JSON.parse(fs.readFileSync(authFile, 'utf8')); } catch (e) { return; }
+  const token = (info && info.auth && info.auth.accessToken) || '';
+  let uid = (info && info.account && info.account.uid) || '';
+  if (!uid && token) {
+    // 从 JWT 的 payload 里取 sub 作为 uid（与旧 hy3-env.ps1 行为一致）
+    try {
+      const p = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+      const pad = p + '='.repeat((4 - (p.length % 4)) % 4);
+      const sub = JSON.parse(Buffer.from(pad, 'base64').toString('utf8')).sub;
+      if (sub) uid = sub;
+    } catch (e) { /* 忽略，uid 留空 */ }
+  }
+  if (token && !process.env.WB_ACCESS_TOKEN) { process.env.WB_ACCESS_TOKEN = token; setEnvVar('WB_ACCESS_TOKEN', token); wbLoginLoaded = true; }
+  if (uid && !process.env.WB_USER_ID) { process.env.WB_USER_ID = String(uid); setEnvVar('WB_USER_ID', String(uid)); wbLoginLoaded = true; }
+}
+
+let API_KEY = process.env.API_KEY || '';
+let apiKeyGenerated = false;
+if (!API_KEY) {
+  API_KEY = 'sk-' + crypto.randomBytes(24).toString('hex');
+  setEnvVar('API_KEY', API_KEY);
+  process.env.API_KEY = API_KEY;
+  apiKeyGenerated = true;
+}
+
+loadWorkbuddyLogin();
+
+function clientAuthorized(req) {
+  const h = req.headers['authorization'] || '';
+  const m = h.match(/^Bearer\s+(\S+)$/i);
+  return !!(m && m[1] === API_KEY);
+}
+
 const PORT = parseInt(process.env.PORT || '8910', 10);
 const UPSTREAM_URL = process.env.UPSTREAM_URL || 'https://copilot.tencent.com/v2/chat/completions';
-const MODEL = process.env.MODEL || 'hy3';
+const MODEL = process.env.MODEL || 'hunyuan-3';            // 对外暴露给客户端的模型名（客户端在 model 字段使用此值）
+const UPSTREAM_MODEL = process.env.UPSTREAM_MODEL || 'hy3'; // 真正发给上游的模型名（hy3 = 腾讯混元 3 免费通道活动模型）
 const up = new URL(UPSTREAM_URL);
 
 // ---------- auth from env only ----------
@@ -315,7 +387,7 @@ function responsesInputToMessages(input) {
   return messages;
 }
 function responsesToChat(req) {
-  const chat = { model: MODEL, messages: responsesInputToMessages(req.input), stream: true };
+  const chat = { model: UPSTREAM_MODEL, messages: responsesInputToMessages(req.input), stream: true };
   if (req.instructions && typeof req.instructions === 'string' && req.instructions.trim()) {
     chat.messages.unshift({ role: 'system', content: req.instructions });
   }
@@ -509,6 +581,13 @@ const server = http.createServer(async (req, res) => {
   try {
     const reqId = randomId('req');
     const url = (req.url || '').split('?')[0];
+    const apiRoutes = ['/v1/chat/completions', '/chat/completions', '/v1/responses', '/responses', '/v1/models', '/models'];
+    if (apiRoutes.includes(url)) {
+      if (!clientAuthorized(req)) {
+        logError('client-auth', reqId, { message: 'missing or invalid API key (Authorization: Bearer <API_KEY>)', code: 'unauthorized' });
+        return sendJson(res, 401, { error: { message: '未授权：请在请求头携带 Authorization: Bearer <API_KEY>', type: 'invalid_request_error', code: 'unauthorized' } });
+      }
+    }
     if (req.method === 'GET' && (url === '/v1/models' || url === '/models')) {
       return sendJson(res, 200, { object: 'list', data: [{ id: MODEL, object: 'model', owned_by: 'tencent', created: 0 }] });
     }
@@ -523,7 +602,7 @@ const server = http.createServer(async (req, res) => {
       let body;
       try { body = JSON.parse(raw); } catch { return sendJson(res, 400, { error: { message: 'invalid json body', type: 'invalid_request_error', code: 'invalid_request_body' } }); }
       const clientStream = body.stream === true;
-      body.model = MODEL;
+      body.model = UPSTREAM_MODEL;
       body.stream = true;
       if (Array.isArray(body.messages)) {
         body.messages = body.messages.map((m) => (m && m.role === 'developer' ? { ...m, role: 'system' } : m));
@@ -615,8 +694,104 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, '127.0.0.1', () => {
-  console.log(`hy3 free-channel proxy listening on http://127.0.0.1:${PORT}/v1`);
-  console.log(`upstream=${UPSTREAM_URL} model=${MODEL}`);
-  console.log(`auth token=${AUTH.token ? 'set' : 'EMPTY'} user_id=${AUTH.uid ? 'set' : 'EMPTY'}`);
-});
+// ---------- startup (all orchestration happens in Node; the .bat is just a launcher) ----------
+// Release the port if a previous instance is still holding it (best-effort, never throws).
+// Windows: look up the listening PID via netstat and taskkill it. Other platforms: lsof + kill.
+function freePortIfOccupied(port) {
+  try {
+    if (process.platform === 'win32') {
+      const out = execSync('netstat -ano -p TCP', { encoding: 'utf8', windowsHide: true });
+      const re = new RegExp(`\\s+(?:127\\.0\\.0\\.1|0\\.0\\.0\\.0|\\[::1\\]|\\[::\\]):${port}\\s+.*LISTENING\\s+(\\d+)`, 'i');
+      for (const line of out.split(/\r?\n/)) {
+        const m = line.match(re);
+        if (m) {
+          try { execSync(`taskkill /pid ${m[1]} /f /t`, { windowsHide: true }); console.warn(`[hy3] 已结束占用端口 ${port} 的旧进程 (pid ${m[1]})`); }
+          catch (e) { /* ignore */ }
+          break;
+        }
+      }
+    } else {
+      execSync(`lsof -ti tcp:${port} | xargs -r kill -9`, { windowsHide: true });
+    }
+  } catch (e) { /* port may already be free or the tool is unavailable */ }
+}
+
+// Self-test right after startup: hit /v1/models with the generated key.
+async function runSelfTest(port) {
+  // 1) local endpoint check (3s timeout — localhost should be instant)
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 3000);
+    const r = await fetch(`http://127.0.0.1:${port}/v1/models`, { headers: { Authorization: `Bearer ${API_KEY}` }, signal: ctrl.signal });
+    clearTimeout(timer);
+    console.log(` 自检 /v1/models : HTTP ${r.status}`);
+    if (r.status !== 200) console.warn('        （/v1/models 未返回 200，请检查上方 WorkBuddy 上游鉴权状态）');
+  } catch (e) {
+    console.warn(` 自检 /v1/models : 失败（${e.message}）`);
+  }
+  // 2) upstream connectivity check (15s timeout — detects rate-limit / auth issues)
+  if (AUTH.token && AUTH.uid) {
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 15000);
+      const r = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${API_KEY}` },
+        body: JSON.stringify({ model: MODEL, messages: [{ role: 'user', content: 'hi' }], stream: false }),
+        signal: ctrl.signal,
+      });
+      clearTimeout(timer);
+      if (r.status === 200) {
+        console.log(' 自检 上游连通 : HTTP 200（混元通道正常）');
+      } else if (r.status === 429) {
+        console.warn(' 自检 上游连通 : HTTP 429（上游限流，代理本身正常，稍后重试即可）');
+      } else {
+        console.warn(` 自检 上游连通 : HTTP ${r.status}（上游可能异常，代理本身正常）`);
+      }
+    } catch (e) {
+      console.warn(` 自检 上游连通 : 超时或失败（${e.message}）— 代理本身正常运行，上游可能限流或不可达`);
+    }
+  }
+  console.log('------------------------------------------------------------');
+  console.log(' 代理已就绪，等待客户端请求...');
+  console.log('============================================================');
+}
+
+function onListening() {
+  console.log('============================================================');
+  console.log(' hy3-proxy 已启动 — 请将以下信息配置到你的客户端');
+  console.log('------------------------------------------------------------');
+  console.log(` API 密钥 : ${API_KEY}`);
+  console.log(`            ${apiKeyGenerated ? '未配置，已随机生成并写入 .env: API_KEY' : '来自 .env: API_KEY'}`);
+  console.log(` API 地址 : http://127.0.0.1:${PORT}/v1`);
+  console.log(` 模型名称 : ${MODEL}`);
+  console.log('------------------------------------------------------------');
+  console.log(` WorkBuddy 上游鉴权 : token=${AUTH.token ? 'set' : 'EMPTY'} user_id=${AUTH.uid ? 'set' : 'EMPTY'}`);
+  if (wbLoginLoaded) console.log('         （WB 登录态由代理自动从 WorkBuddy 客户端读取并写入 .env）');
+  console.log(` 上游地址 : ${UPSTREAM_URL}  (上游模型 ${UPSTREAM_MODEL})`);
+  console.log('============================================================');
+  if (!AUTH.token || !AUTH.uid) {
+    console.warn('[hy3][警告] 未检测到 WorkBuddy 登录态 (WB_ACCESS_TOKEN/WB_USER_ID)，代理将返回 503。');
+    console.warn('       请运行 start-hy3.bat 或手动填写 .env 后重启。');
+  }
+  runSelfTest(PORT);
+}
+
+function attemptListen(triesLeft) {
+  server.once('error', (e) => {
+    if (e.code === 'EADDRINUSE' && triesLeft > 1) {
+      console.warn(`[hy3] 端口 ${PORT} 仍被占用，1.5 秒后重试...`);
+      setTimeout(() => attemptListen(triesLeft - 1), 1500);
+    } else if (e.code === 'EADDRINUSE') {
+      console.error(`[hy3][错误] 端口 ${PORT} 持续被占用，请手动结束占用该端口的进程后再启动。`);
+      process.exit(1);
+    } else {
+      console.error('[hy3][错误] 服务器启动失败：' + e.message);
+      process.exit(1);
+    }
+  });
+  server.listen(PORT, '127.0.0.1', onListening);
+}
+
+freePortIfOccupied(PORT);
+attemptListen(3);

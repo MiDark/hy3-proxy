@@ -28,7 +28,10 @@ $token = ''
 $uid = ''
 for ($i = 0; $i -lt 5; $i++) {
   try {
-    $j = Get-Content -Raw -LiteralPath $authFile | ConvertFrom-Json
+    # 必须以 UTF-8 读取：该登录文件含中文（昵称等），用默认编码(GBK/ANSI)读取会
+    # 导致 JSON 解析失败、accessToken/uid 取不到。
+    $jsonText = [System.IO.File]::ReadAllText($authFile, [System.Text.Encoding]::UTF8)
+    $j = $jsonText | ConvertFrom-Json
     $token = [string]$j.auth.accessToken
     $uid = [string]$j.account.uid
     if ([string]::IsNullOrWhiteSpace($uid)) { $uid = Decode-JwtSub $token }

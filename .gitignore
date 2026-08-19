@@ -1,8 +1,8 @@
 # secrets / local config (not to be committed)
 .env
 
-# logs produced at runtime
-*.log
+# logs produced at runtime (all runtime logs, incl. date-stamped archives, live in log/)
+log/
 
 # dependencies (none currently, but keep safe)
 node_modules/

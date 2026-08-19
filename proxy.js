@@ -111,12 +111,13 @@ function readBody(req) {
 // ---------- log rotation (date-stamped archives) ----------
 // Each log file is rotated when it exceeds MAX_LOG_BYTES OR when the calendar
 // day changes (so you naturally get one archive per day). Archives are named
-// with a date marker instead of .1/.2, e.g. hy3-error.log.2026-08-18; if more
-// than one rotation happens on the same day, a time suffix is appended
-// (hy3-error.log.2026-08-18-143500). Oldest archives beyond MAX_LOG_BACKUPS
+// with a date marker instead of .1/.2, e.g. log/hy3-error.log.2026-08-18; if
+// more than one rotation happens on the same day, a time suffix is appended
+// (log/hy3-error.log.2026-08-18-143500). Oldest archives beyond MAX_LOG_BACKUPS
 // are pruned. Never throws.
 const MAX_LOG_BYTES = Math.max(64 * 1024, parseInt(process.env.MAX_LOG_BYTES || '5242880', 10)); // default 5MB
 const MAX_LOG_BACKUPS = Math.max(1, parseInt(process.env.MAX_LOG_BACKUPS || '30', 10)); // keep ~30 date archives
+const LOG_DIR = path.join(__dirname, 'log'); // all runtime logs (incl. date-stamped archives) live under log/
 function pad2(n) { return String(n).padStart(2, '0'); }
 function dateStampOf(d) { return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`; }
 function rotatedNameFor(file, dayStr, now) {
@@ -150,6 +151,7 @@ function rotateLogIfNeeded(file) {
 }
 function appendLogRotated(file, line) {
   try {
+    fs.mkdirSync(LOG_DIR, { recursive: true }); // ensure log/ exists (fresh clone / first run)
     rotateLogIfNeeded(file);
     fs.appendFileSync(file, line + '\n', 'utf8');
   } catch (e) { /* never break the proxy on logging */ }
@@ -158,7 +160,7 @@ function appendLogRotated(file, line) {
 function logDebug(route, body, upStatus, respSnippet, id) {
   try {
     if (Array.isArray(body?.tools) && body.tools.length > 0) {
-      appendLogRotated(path.join(__dirname, 'hy3-requests.log'), JSON.stringify({ t: new Date().toISOString(), route, body }));
+      appendLogRotated(path.join(LOG_DIR, 'hy3-requests.log'), JSON.stringify({ t: new Date().toISOString(), route, body }));
     }
     const rec = {
       t: new Date().toISOString(),
@@ -176,8 +178,47 @@ function logDebug(route, body, upStatus, respSnippet, id) {
       upStatus,
       resp: respSnippet ? respSnippet.slice(0, 300) : '',
     };
-    appendLogRotated(path.join(__dirname, 'hy3-debug.log'), JSON.stringify(rec));
+    appendLogRotated(path.join(LOG_DIR, 'hy3-debug.log'), JSON.stringify(rec));
   } catch (e) { /* debug log must never break the proxy */ }
+}
+
+// ---------- console connection logging ----------
+// 有客户端请求时，在终端实时打印请求/响应内容与 token 用量（纯展示，永不抛错）
+function truncateText(s, n) {
+  const t = typeof s === 'string' ? s : JSON.stringify(s ?? '');
+  return t.length <= n ? t : `${t.slice(0, n)}...(+${t.length - n} 字符)`;
+}
+function messageBrief(m) {
+  if (!m) return '(null)';
+  const role = m.role || '?';
+  if (Array.isArray(m.tool_calls) && m.tool_calls.length) {
+    return `[${role}] tool_calls -> ${m.tool_calls.map((t) => t.function?.name || '?').join(', ')}`;
+  }
+  if (Array.isArray(m.content)) {
+    const text = m.content.map((c) => (typeof c === 'string' ? c : (c?.type === 'text' ? c.text : `[${c?.type}]`))).join(' ').trim();
+    return `[${role}] ${truncateText(text, 200)}`;
+  }
+  const content = typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '');
+  return `[${role}] ${truncateText(content, 200)}`;
+}
+function logConn(route, reqId, text) {
+  console.log(`[hy3][${route}] ${new Date().toLocaleTimeString('zh-CN', { hour12: false })} ${text}`);
+}
+function logRequest(route, reqId, body) {
+  const messages = Array.isArray(body?.messages) ? body.messages : [];
+  logConn(route, reqId, `请求  id=${reqId} stream=${!!body?.stream} model=${body?.model || MODEL} messages=${messages.length} 估算输入约${estimateTokens(messages)} tokens`);
+  if (messages.length) {
+    const shown = messages.slice(-8);
+    for (const m of shown) logConn(route, reqId, `  ${messageBrief(m)}`);
+    if (messages.length > shown.length) logConn(route, reqId, `  …(省略前 ${messages.length - shown.length} 条)`);
+  }
+}
+function logResponse(route, reqId, status, ms, usage, reply) {
+  const u = usage
+    ? `in=${usage.input_tokens ?? usage.prompt_tokens ?? '?'} out=${usage.output_tokens ?? usage.completion_tokens ?? '?'} total=${usage.total_tokens ?? '?'}`
+    : 'in=? out=? total=?';
+  logConn(route, reqId, `响应  id=${reqId} status=${status} 耗时=${ms}ms tokens(${u})`);
+  if (reply) logConn(route, reqId, `  回复: ${truncateText(reply, 300)}`);
 }
 
 // ---------- content filter detection ----------
@@ -193,8 +234,9 @@ function isContentFilteredChat(chat) {
 // Scans a raw upstream SSE byte stream and logs a single marker if the
 // upstream signals content filtering mid-stream. Used for streaming routes
 // where we cannot run isContentFilteredChat (no merged object available yet).
-function makeFilterScanTransform(route, body) {
+function makeFilterScanTransform(route, body, onUsage) {
   let flagged = false;
+  let usage = null;
   return new Transform({
     transform(chunk, _enc, cb) {
       if (!flagged) {
@@ -205,7 +247,23 @@ function makeFilterScanTransform(route, body) {
           logDebug(route, body, 200, 'CONTENT_FILTER(stream)');
         }
       }
+      if (onUsage) {
+        const s = chunk.toString('utf8');
+        for (const line of s.split(/\r?\n/)) {
+          if (!line.startsWith('data:')) continue;
+          const d = line.slice(5).trim();
+          if (!d || d === '[DONE]') continue;
+          try {
+            const obj = JSON.parse(d);
+            if (obj && obj.usage) usage = obj.usage;
+          } catch { /* non-JSON event */ }
+        }
+      }
       cb(null, chunk);
+    },
+    flush(cb) {
+      if (onUsage) { try { onUsage(usage); } catch (e) { /* never break the stream */ } }
+      cb();
     },
   });
 }
@@ -221,7 +279,7 @@ function logError(route, id, payload) {
       id: id || null,
       ...(typeof payload === 'string' ? { message: payload } : (payload || {})),
     };
-    appendLogRotated(path.join(__dirname, 'hy3-error.log'), JSON.stringify(rec));
+    appendLogRotated(path.join(LOG_DIR, 'hy3-error.log'), JSON.stringify(rec));
   } catch (e) { /* never break the proxy */ }
 }
 
@@ -590,6 +648,7 @@ const server = http.createServer(async (req, res) => {
       }
     }
     if (req.method === 'GET' && (url === '/v1/models' || url === '/models')) {
+      logConn('models', reqId, `GET 模型列表 → ${MODEL_ID} (${MODEL})`);
       return sendJson(res, 200, { object: 'list', data: [{ id: MODEL_ID, name: MODEL, group: MODEL_GROUP, object: 'model', owned_by: 'tencent', created: 0 }] });
     }
     if (req.method !== 'POST') return sendJson(res, 405, { error: { message: 'method not allowed', type: 'invalid_request_error', code: 'method_not_allowed' } });
@@ -611,7 +670,9 @@ const server = http.createServer(async (req, res) => {
       body.messages = sanitizeSystemMessages(body.messages);
       try { body.messages = trimChatMessages(body.messages || [], 'chat'); }
       catch (e) { logError('chat', reqId, { stage: 'context_trim', message: e.message }); return sendJson(res, e.status || 400, { error: { message: e.message, type: 'invalid_request_error', code: 'context_length_exceeded' } }); }
+      const startMs = Date.now();
       logDebug('chat', body, null, null, reqId);
+      logRequest('chat', reqId, body);
       upstreamRequest(body, (upRes) => {
         if (upRes.statusCode !== 200) {
           const errChunks = [];
@@ -619,6 +680,7 @@ const server = http.createServer(async (req, res) => {
           upRes.on('end', () => {
             const full = Buffer.concat(errChunks).toString('utf8');
             logError('chat', reqId, { status: upRes.statusCode, upstream_body: full.slice(0, 2000) });
+            logResponse('chat', reqId, upRes.statusCode, Date.now() - startMs, null, full.slice(0, 200));
           });
           logDebug('chat', body, upRes.statusCode, '', reqId);
           res.writeHead(upRes.statusCode || 502, { 'Content-Type': upRes.headers['content-type'] || 'application/json' });
@@ -627,7 +689,7 @@ const server = http.createServer(async (req, res) => {
         }
         if (clientStream) {
           res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache', 'Connection': 'keep-alive', 'X-Accel-Buffering': 'no' });
-          const scan = makeFilterScanTransform('chat', body);
+          const scan = makeFilterScanTransform('chat', body, (usage) => logResponse('chat', reqId, 200, Date.now() - startMs, usage));
           upRes.pipe(scan);
           scan.pipe(res);
           return;
@@ -635,6 +697,7 @@ const server = http.createServer(async (req, res) => {
         mergeSSE(upRes).then((chat) => {
           if (isContentFilteredChat(chat)) logDebug('chat', body, 200, 'CONTENT_FILTER', reqId);
           sendJson(res, 200, chat);
+          logResponse('chat', reqId, 200, Date.now() - startMs, chat.usage, chat.choices?.[0]?.message?.content);
         }).catch((e) => { logError('chat', reqId, { stage: 'merge_sse', message: e.message }); sendJson(res, 502, { error: { message: 'merge failed: ' + e.message, type: 'api_error', code: 'upstream_error' } }); });
       });
       return;
@@ -649,7 +712,9 @@ const server = http.createServer(async (req, res) => {
       chat.messages = sanitizeSystemMessages(chat.messages);
       try { chat.messages = trimChatMessages(chat.messages, 'responses'); }
       catch (e) { logError('responses', reqId, { stage: 'context_trim', message: e.message }); return sendJson(res, e.status || 400, { error: { message: e.message, type: 'invalid_request_error', code: 'context_length_exceeded' } }); }
+      const startMs = Date.now();
       logDebug('responses', chat, null, null, reqId);
+      logRequest('responses', reqId, chat);
       upstreamRequest(chat, (upRes) => {
         if (upRes.statusCode !== 200) {
           const errChunks = [];
@@ -657,6 +722,7 @@ const server = http.createServer(async (req, res) => {
           upRes.on('end', () => {
             const full = Buffer.concat(errChunks).toString('utf8');
             logError('responses', reqId, { status: upRes.statusCode, upstream_body: full.slice(0, 2000) });
+            logResponse('responses', reqId, upRes.statusCode, Date.now() - startMs, null, full.slice(0, 200));
           });
           logDebug('responses', chat, upRes.statusCode, '', reqId);
           res.writeHead(upRes.statusCode || 502, { 'Content-Type': upRes.headers['content-type'] || 'application/json' });
@@ -667,11 +733,12 @@ const server = http.createServer(async (req, res) => {
           mergeSSE(upRes).then((chatRes) => {
             if (isContentFilteredChat(chatRes)) logDebug('responses', chat, 200, 'CONTENT_FILTER', reqId);
             sendJson(res, 200, chatToResponses(chatRes, body));
+            logResponse('responses', reqId, 200, Date.now() - startMs, chatRes.usage, chatRes.choices?.[0]?.message?.content);
           }).catch((e) => { logError('responses', reqId, { stage: 'merge_sse', message: e.message }); sendJson(res, 502, { error: { message: 'responses merge failed: ' + e.message, type: 'api_error', code: 'upstream_error' } }); });
           return;
         }
         res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache', 'Connection': 'keep-alive', 'X-Accel-Buffering': 'no' });
-        const scan = makeFilterScanTransform('responses', chat);
+        const scan = makeFilterScanTransform('responses', chat, (usage) => logResponse('responses', reqId, 200, Date.now() - startMs, usage));
         upRes.pipe(scan);
         const streamer = createResponsesStreamer(MODEL, body);
         (async () => {
@@ -755,6 +822,7 @@ async function runSelfTest(port) {
   }
   console.log('------------------------------------------------------------');
   console.log(' 代理已就绪，等待客户端请求...');
+  console.log(' 有请求时将在下方实时打印通信内容与 token 用量');
   console.log('============================================================');
 }
 
